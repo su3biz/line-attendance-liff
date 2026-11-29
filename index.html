@@ -433,8 +433,8 @@ function renderManagerRecords(records){
  applyWriteMode();
 }
 function managerEntryState(row){
- if(typeof row.targetActorId!=='string'||!row.targetActorId||typeof row.displayName!=='string'||!Number.isSafeInteger(row.revision)||row.revision<0||typeof row.stateToken!=='string'||!/^[a-f0-9]{64}$/.test(row.stateToken))throw Error('manager entry identity');
- return {employeeId:row.targetActorId,attendanceEmployeeId:row.attendanceEmployeeId||'',displayName:row.displayName,revision:row.revision,stateToken:row.stateToken,schedule:normalizeSchedule(row.schedule),attendance:normalizeAttendance(row.attendance)};
+ if(typeof row.targetActorId!=='string'||!row.targetActorId||typeof row.displayName!=='string')throw Error('manager entry identity');
+ return {employeeId:row.targetActorId,attendanceEmployeeId:row.attendanceEmployeeId||'',displayName:row.displayName,schedule:normalizeSchedule(row.schedule),attendance:normalizeAttendance(row.attendance)};
 }
 function render(data){
  entryState=null;dateClass=data.dateClass;managerCreateSection.hidden=data.actorRole!=='manager';
@@ -447,9 +447,9 @@ function render(data){
  if(data.actorRole==='employee'&&data.selfShift){
   list.replaceChildren();
   managerRecords=[];managerEmployeeSelect.replaceChildren();managerEmployeeSelect.disabled=true;
-  const value=data.selfShift;if(typeof value.employeeId!=='string'||!value.employeeId||typeof value.displayName!=='string'||!value.displayName.trim()||!Number.isSafeInteger(value.revision)||value.revision<0||typeof value.stateToken!=='string'||!/^[a-f0-9]{64}$/.test(value.stateToken))throw Error('self entry identity');
+  const value=data.selfShift;if(typeof value.employeeId!=='string'||!value.employeeId||typeof value.displayName!=='string'||!value.displayName.trim())throw Error('self entry identity');
   const schedule=normalizeSchedule(value.schedule),attendance=normalizeAttendance(value.attendance);if(!['today','past','future'].includes(dateClass))throw Error('date class');
-  entryState={employeeId:value.employeeId,attendanceEmployeeId:value.attendanceEmployeeId||'',displayName:value.displayName,revision:value.revision,stateToken:value.stateToken,schedule,attendance};
+  entryState={employeeId:value.employeeId,attendanceEmployeeId:value.attendanceEmployeeId||'',displayName:value.displayName,schedule,attendance};
   employeeName.textContent=entryState.displayName;plannedTime.textContent=schedule?'予定: '+(schedule.startTime||'未入力')+'–'+(schedule.endTime||'未入力')+(schedule.startTime&&schedule.endTime&&schedule.endTime<schedule.startTime?'（翌日）':''):'シフト予定は未登録です。';
   populateTimeSelect(startTimeInput,attendance?attendance.startTime:(schedule?schedule.startTime:''));populateTimeSelect(endTimeInput,attendance?attendance.endTime:(schedule?schedule.endTime:''));entryCard.hidden=false;applyWriteMode();return;
  }
@@ -462,24 +462,23 @@ function entryOutcomeMatches(data,type,previous,expectedWorkDate,startTime,endTi
  else if(data.actorRole==='employee')value=data.selfShift;
  if(!value)return false;
  const schedule=value.schedule||null,attendance=value.attendance||null;
- // The canonical sheet readback confirms a mutation. revision remains a numeric
- // compatibility field, but is no longer an ordered success signal.
+ // The canonical sheet readback confirms a mutation.
  if(type==='delete')return schedule===null&&attendance===null;
  if(!schedule||schedule.startTime!==startTime||schedule.endTime!==endTime)return false;
  if(data.dateClass==='future'){const old=previous.attendance;return (old===null&&attendance===null)||(old&&attendance&&old.startTime===attendance.startTime&&old.endTime===attendance.endTime);}
  return !!attendance&&attendance.startTime===startTime&&attendance.endTime===endTime;
 }
 function applyMutationResult(result,type,previous,workDate){
- if(!result||result.ok!==true||result.employeeId!==previous.employeeId||result.workDate!==workDate||!Number.isSafeInteger(result.revision)||typeof result.stateToken!=='string'||!/^[a-f0-9]{64}$/.test(result.stateToken))throw Error('mutation response');
+ if(!result||result.ok!==true||result.employeeId!==previous.employeeId||result.workDate!==workDate)throw Error('mutation response');
  const schedule=normalizeSchedule(result.schedule),attendance=normalizeAttendance(result.attendance);
- entryState={...previous,schedule,attendance,revision:result.revision,stateToken:result.stateToken};
+ entryState={...previous,schedule,attendance};
  if(managerCreateSection.hidden){
   plannedTime.textContent=schedule?'予定: '+(schedule.startTime||'未入力')+'–'+(schedule.endTime||'未入力')+(schedule.startTime&&schedule.endTime&&schedule.endTime<schedule.startTime?'（翌日）':''):'シフト予定は未登録です。';
   populateTimeSelect(startTimeInput,attendance?attendance.startTime:(schedule?schedule.startTime:''));populateTimeSelect(endTimeInput,attendance?attendance.endTime:(schedule?schedule.endTime:''));
  }else{
   const record=managerRecords.find(item=>item.targetActorId===previous.employeeId);
   if(!record)throw Error('manager record missing');
-  record.schedule=schedule;record.attendance=attendance;record.revision=result.revision;record.stateToken=result.stateToken;
+  record.schedule=schedule;record.attendance=attendance;
   record.plannedStart=schedule&&schedule.startTime||'';record.plannedEnd=schedule&&schedule.endTime||'';
   record.actualStart=(attendance||schedule)&&((attendance||schedule).startTime)||'';record.actualEnd=(attendance||schedule)&&((attendance||schedule).endTime)||'';
   record.saved=!!attendance;record.plannedEndNextDay=!!(schedule&&schedule.startTime&&schedule.endTime&&schedule.endTime<schedule.startTime);
@@ -513,14 +512,13 @@ async function mutateEntry(type,operationStartedAt=monotonicNow()){
  busy=true;workDateInput.disabled=true;retry.disabled=true;applyWriteMode();setLoading(true,type==='delete'?'勤務情報を削除しています…':'勤務情報を保存しています…');let failure=null,successMessage='';
  try{
   let result=null;
-  try{result=await api({action:'shiftMutation',type:type==='delete'?'delete':(current.schedule?'update':'create'),requestId,employeeId:current.employeeId,workDate:saveDate,expectedRevision:String(current.revision),expectedStateToken:current.stateToken,startTime,endTime},'mutation',measurement);}catch(err){failure=err;}
+  try{result=await api({action:'shiftMutation',type:type==='delete'?'delete':(current.schedule?'update':'create'),requestId,employeeId:current.employeeId,workDate:saveDate,startTime,endTime},'mutation',measurement);}catch(err){failure=err;}
   if(failure&&['AUTH_RECOVERY_NAVIGATING','TOKEN_EXPIRED_RECOVERY_FAILED','AUTHENTICATION_FAILED'].includes(failure.code)){
    if(failure.code!=='AUTH_RECOVERY_NAVIGATING')showConnectionError(failure.code==='TOKEN_EXPIRED_RECOVERY_FAILED'?failure.message:messages.AUTHENTICATION_FAILED,failure.code);
    return;
   }
   if(result){const updateStartedAt=monotonicNow();applyMutationResult(result,type,current,saveDate);measurement.uiUpdateMs=monotonicNow()-updateStartedAt;if(result.performance&&result.performance.requestId===requestId)measurement.server=result.performance;measurement.outcome='mutation_success';clearConnectionError();successMessage=type==='delete'?'削除しました。':'保存しました。';
-   // The successful response contains the canonical target state and token;
-   // the adapter verifies it before returning. Keep the result local.
+   // The successful response contains the canonical target state. Keep the result local.
   }
   else if(failure&&(!failure.code||['OUTCOME_UNKNOWN','ROLLBACK_FAILED','UNAVAILABLE','SAVE_UNKNOWN','TRANSPORT_ERROR'].includes(failure.code))){
    measurement.outcome=failure.code==='OUTCOME_UNKNOWN'?'outcome_unknown':'transport_or_rollback_uncertain';
