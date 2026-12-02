@@ -42,7 +42,7 @@
 <h1>勤務予定・実績</h1>
 <p>勤務日と勤務時間を確認し、修正や削除は申請してください。</p>
 <details id="requestStatusSection" class="request-status" aria-label="申請状況" hidden><summary id="requestStatusToggle">申請状況</summary><div id="requestStatusList" aria-live="polite"></div></details>
-<details id="managerRequestSection" class="manager-request-panel" hidden><summary id="managerRequestCount">0件の申請があります。</summary><div id="managerRequestList" aria-live="polite"></div></details>
+<details id="managerRequestSection" class="manager-request-panel" hidden><summary id="managerRequestCount">0件の申請があります。</summary><div class="manager-request-batch"><label><input id="managerRequestSelectAll" type="checkbox" aria-label="申請をすべて選択">すべて選択</label><button id="managerRequestBatchApprove" type="button" disabled>選択分を一括承認</button></div><div id="managerRequestList" aria-live="polite"></div></details>
 <div id="workControls"><label class="muted">勤怠日 <input id="workDate" type="date" min="2026-10-01" required></label><label id="managerEmployeeLabel" class="muted" hidden>従業員 <select id="managerEmployeeSelect" aria-label="従業員" disabled></select></label></div>
 <p id="monthSheetsMessage" class="month-sheets-message" role="status" aria-live="polite" hidden></p>
 <section id="entryCard" class="entry-card" hidden>
@@ -75,7 +75,9 @@
 'use strict';
 const LIFF_ID='2012227652-CgVMkyBb';
 const GAS_URL='https://script.google.com/macros/s/AKfycbwNVg7XfJfnh1JUq_YDT5GQnaqGdMkYyhvqoZcdg0m2Xg6XKeO_8mVaUXqrFsJNyQBn/exec';
-let token='',busy=false,requestSequence=0,liffReady=false,liffInitPromise=null,requestListAttempted=false,managerRequestListAttempted=false,employeeRequestRole=false,employeeRequestsCache=[],managerRequestsCache=[];
+let token='',busy=false,requestSequence=0,liffReady=false,liffInitPromise=null,requestListAttempted=false,managerRequestListAttempted=false,employeeRequestRole=false,employeeRequestPromise=null,managerRequestPromise=null,employeeRequestsCache=[],managerRequestsCache=[],managerRequestSelection=new Set();
+const managerRequestBatchApprove=document.getElementById('managerRequestBatchApprove');const managerRequestSelectAll=document.getElementById('managerRequestSelectAll');
+managerRequestBatchApprove.addEventListener('click',approveManagerRequestsBatch);managerRequestSelectAll.addEventListener('change',()=>{managerRequestSelection=new Set(managerRequestSelectAll.checked?managerRequestsCache.map(request=>request.requestId):[]);renderManagerRequests(managerRequestsCache);});
 const app=document.getElementById('app');
 // Diagnostic panels are restricted to the DEV GAS deployment. DEMO has its own entry point and credentials.
 const diagnosticEnabled=LIFF_ID==='2012227652-CgVMkyBb'&&GAS_URL==='https://script.google.com/macros/s/AKfycbx4hCvYIKhSJlnDpGaKAUTk8iiEkvWaxfp957GDirqv3dam6rhloMM9FDAmP4VQtMPS/exec'&&new URLSearchParams(window.location.search).get('debug')==='1';
@@ -137,6 +139,8 @@ const deleteButton=document.getElementById('deleteButton');
 const requestStatusSection=document.getElementById('requestStatusSection'),requestStatusList=document.getElementById('requestStatusList');
 const managerRequestSection=document.getElementById('managerRequestSection'),managerRequestCount=document.getElementById('managerRequestCount'),managerRequestList=document.getElementById('managerRequestList');
 let entryState=null,dateClass='invalid',shiftWritesEnabled=false,attendanceWritesEnabled=false,selectedManagerEmployeeId='',managerRecords=[];
+let managerRecordsByActorId=new Map(),managerEntryStatesByActorId=new Map();
+const managerCardStates=new WeakMap();
 const BASE_DATE='2026-10-01';
 const LOAD_ERROR='通信エラーが発生しました。サーバーに接続できませんでした。通信状態を確認し、「再接続」を押してください。';
 const SAVE_UNKNOWN_ERROR='保存結果を確認できませんでした。重複書き込みを避けるため再保存せず、再接続して最新状態を確認してください。';
@@ -144,6 +148,7 @@ const DELETE_UNKNOWN_ERROR='削除結果を確認できませんでした。再�
 const REQUEST_TIMEOUT_MS=20000;
 const LIFF_INIT_TIMEOUT_MS=15000;
 const AUTH_RECOVERY_SESSION_KEY='lineAttendanceAuthRecoveryAttempt';
+const AUTH_SERVICE_SESSION_PREFIX='lineAttendanceServiceSession:v1:';
 const messages={REGISTRATION_INVALID:'登録コードを確認できません。',ALREADY_REGISTERED:'このLINEアカウントは登録済みです。',DISABLED:'機能が停止中です。',AUTHENTICATION_FAILED:'LINE本人確認に失敗しました。',AUTHORIZATION_DENIED:'利用者設定を確認できません。',NOT_FOUND:'対象の勤務情報を確認できません。',CONFLICT:'別の操作で更新されています。勤怠情報を再取得してください。',UNAVAILABLE:'保存結果を確認できません。重複書き込みを避けるため再送せず、シフト表・勤怠表と変更履歴を確認してください。',SAVE_FAILED:'保存に失敗しました。変更前の状態への復旧が確認されています。入力内容を確認して再度操作してください。',SAVE_UNKNOWN:'保存結果を確定できません。重複書き込みを避けるため再送せず、シフト表・勤怠表と変更履歴を確認してください。',INVALID_REQUEST:'開始・終了時刻を確認してください。',WRITE_FAILED:'保存に失敗しました。変更前の状態への復旧が確認されています。',ROLLBACK_FAILED:'一部の更新に失敗し、復旧を確認できません。再送せず、両方の表と変更履歴を確認してください。',OUTCOME_UNKNOWN:'保存結果を確定できません。再送せず、両方の表と変更履歴を確認してください。',IDEMPOTENCY_CONFLICT:'同じ処理IDで異なる内容が検出されました。再接続して最新状態を確認してください。',STORAGE_UNAVAILABLE:'保存先の状態を確認できません。管理者に確認してください。',STORAGE_NOT_CONFIGURED:'保存先が設定されていません。管理者に確認してください。',FORBIDDEN:'この操作は許可されていません。',UNTRUSTED_ACTOR:'LINE本人確認に失敗しました。',FUTURE_ACTUAL_ONLY:'未来日の勤怠実績のみの記録は保存できません。日付を確認してください。',MONTHLY_CREATE_FAILED:'月次シートを作成できませんでした。下の結果を確認してください。',MONTHLY_CREATE_PARTIAL:'シフト表または勤怠表の一方だけ作成できませんでした。下の結果を確認してください。',DUPLICATE_REQUEST:'この対象日にはすでに申請があります。申請状況を確認してください。',REQUEST_NOT_FOUND:'対象の申請が見つかりません。申請一覧を更新してください。',REQUEST_NOT_PENDING:'この申請はすでに処理されています。申請一覧を更新してください。',REQUEST_STORAGE_UNAVAILABLE:'申請を保存できませんでした。時間をおいて再度お試しください。',APPROVAL_SAVE_FAILED:'保存できませんでした。もう一度お試しください。',APPROVAL_OUTCOME_UNKNOWN:'保存結果を確認できません。最新の勤務データを確認してから、もう一度お試しください。',APPROVAL_SAVED_REQUEST_REMAINS:'勤務データは保存されましたが、申請の完了を確認できません。勤務データを確認してください。申請一覧を更新しています。'};
 const AUTH_FAILURE_DIAGNOSTIC_CODES=new Set(['VERIFY_CONFIG_INVALID','VERIFY_TRANSPORT_ERROR','VERIFY_RESPONSE_INVALID','VERIFY_HTTP_ERROR','VERIFY_RESPONSE_READ_ERROR','VERIFY_JSON_INVALID','CLAIM_ISSUER_MISMATCH','CLAIM_AUDIENCE_MISMATCH','CLAIM_SUB_INVALID','CLAIM_EXPIRY_INVALID','CLAIM_EXPIRED']);
 const SHIFT_MUTATION_DIAGNOSTIC_CODES=new Set(['idempotency_record_invalid','post_state_mismatch','history_readback_error','post_state_mismatch_after_history_error','post_state_check_error','idempotency_fingerprint_mismatch','history_record_invalid','history_event_mismatch','post_commit_state_read_error','lock_release_error']);
@@ -156,6 +161,7 @@ const CLIENT_DIAGNOSTIC_STAGES=new Set(['attendance-fetch','attendance-http','at
 function clientDiagnostic(code,stage,diagnosticId=''){if(!CLIENT_DIAGNOSTIC_CODES.has(code)||!CLIENT_DIAGNOSTIC_STAGES.has(stage))return;const entry={code,stage};if(stage.startsWith('request-')&&/^[a-f0-9]{12}$/.test(diagnosticId))entry.diagnosticId=diagnosticId;try{console.info('WORK_ENTRY_DIAGNOSTIC '+JSON.stringify(entry));}catch(_){} }
 function makeRequestDiagnosticId(){if(!diagnosticEnabled)return '';try{const bytes=crypto.getRandomValues(new Uint8Array(6));return Array.from(bytes,value=>value.toString(16).padStart(2,'0')).join('');}catch(_){return '';}}
 let authRecoveryExhausted=false;
+let serviceSessionSub='',serviceSessionId='';
 function sessionStore(){try{return typeof window!=='undefined'?window.sessionStorage:null;}catch(_){return null;}}
 function tokenSnapshot(){
  let currentToken='',decoded=null;try{currentToken=liff.getIDToken()||'';}catch(_){}try{decoded=liff.getDecodedIDToken();}catch(_){}
@@ -185,24 +191,50 @@ async function ensureFreshIdToken(){
  if(state.reason==='TOKEN_EXPIRED')beginExpiredTokenRecovery();
  throw recoveryError('AUTHENTICATION_FAILED','LINE本人確認情報を取得できません。');
 }
-async function api(fields,phase='attendance',measurement=null){
+function serviceSessionStore(){
+ let decoded=null;try{decoded=liff.getDecodedIDToken();}catch(_){}
+ const sub=decoded&&typeof decoded.sub==='string'&&decoded.sub.length>0&&decoded.sub.length<=255?decoded.sub:'';
+ if(!sub){serviceSessionSub='';serviceSessionId='';return {get:()=>'',set:()=>{},remove:()=>{}};}
+ if(serviceSessionSub!==sub){serviceSessionSub=sub;serviceSessionId='';}
+ return (async()=>{
+  let localKey='';
+  try{
+   if(window.crypto&&window.crypto.subtle&&typeof TextEncoder==='function'){
+    const digest=await window.crypto.subtle.digest('SHA-256',new TextEncoder().encode(sub));
+    localKey=AUTH_SERVICE_SESSION_PREFIX+Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
+   }
+  }catch(_){}
+  let local=null;if(localKey)try{local=window.localStorage;}catch(_){}
+  return {
+   get:()=>{let value=serviceSessionId;if(!value&&local)try{value=local.getItem(localKey)||'';}catch(_){}if(value&&!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)){serviceSessionId='';if(local)try{local.removeItem(localKey);}catch(_){}return '';}return value;},
+   set:value=>{serviceSessionId=value;if(local)try{local.setItem(localKey,value);}catch(_){}},
+   remove:()=>{serviceSessionId='';if(local)try{local.removeItem(localKey);}catch(_){}}
+  };
+ })();
+}
+async function api(fields,phase='attendance',measurement=null,sessionRetry=false){
  const safePhase=CLIENT_DIAGNOSTIC_PHASES.has(phase)?phase:'attendance';
- const requestOperation=fields&&['requestApprove','requestCancel'].includes(fields.action),diagnosticId=requestOperation&&diagnosticEnabled?makeRequestDiagnosticId():'';
+ const requestOperation=fields&&['requestApprove','requestApproveBatch','requestCancel'].includes(fields.action),diagnosticId=requestOperation&&diagnosticEnabled?makeRequestDiagnosticId():'';
  const apiFields=diagnosticId?Object.assign({},fields,{diagnosticId}):fields;
  trace(safePhase+'_request','開始','要求を生成');
  if(requestOperation)trace('request_operation','開始',fields.action+' / '+(diagnosticId?'correlation '+diagnosticId:'correlation disabled'));
- trace('id_token','開始','値は非表示');
- try{await ensureFreshIdToken();}catch(error){trace('id_token','失敗',error&&error.code==='TOKEN_EXPIRED_RECOVERY_FAILED'?'期限切れ復旧失敗':'取得または検証に失敗');throw error;}
- trace('id_token','成功','取得済み・値は非表示');
+ let authStore,activeSession='';try{const storeResult=serviceSessionStore();authStore=storeResult&&typeof storeResult.then==='function'?await storeResult:storeResult;activeSession=authStore.get();}catch(_){authStore={get:()=>'',set:()=>{},remove:()=>{}};}
+ trace('auth_credential','開始',activeSession?'service session':'LINE ID Token');
+ if(!activeSession){try{await ensureFreshIdToken();}catch(error){trace('auth_credential','失敗',error&&error.code==='TOKEN_EXPIRED_RECOVERY_FAILED'?'期限切れ復旧失敗':'取得または検証に失敗');throw error;}}
+ trace('auth_credential','成功',activeSession?'service session':'LINE ID Token / 値は非表示');
  diagnostic('start','開始');diagnostic('fetch','実行中');diagnostic('http','未取得');diagnostic('json','未実行');diagnostic('gas','未判定');
- const body=new URLSearchParams({id_token:token,...apiFields}),controller=new AbortController();trace(safePhase+'_request','成功','送信データを生成');const timer=setTimeout(()=>controller.abort(),REQUEST_TIMEOUT_MS);
+ const credential=activeSession?{session_id:activeSession}:{id_token:token};
+ const body=new URLSearchParams({...credential,...apiFields}),controller=new AbortController();trace(safePhase+'_request','成功','送信データを生成');const timer=setTimeout(()=>controller.abort(),REQUEST_TIMEOUT_MS);
  try{
   let r;trace(safePhase+'_post','開始','POST');try{if(measurement)measurement.fetchStartedAt=monotonicNow();r=await fetch(GAS_URL,{method:'POST',body,redirect:'follow',referrerPolicy:'no-referrer',signal:controller.signal});if(measurement){measurement.responseReceivedAt=monotonicNow();measurement.fetchMs=measurement.responseReceivedAt-measurement.fetchStartedAt;}diagnostic('fetch','成功');trace(safePhase+'_post','成功','fetch完了');trace('http_response','成功','HTTP '+r.status+' / redirect '+(r.redirected?'あり':'なし'));}catch(err){if(measurement)measurement.responseReceivedAt=monotonicNow();diagnostic('fetch','失敗');trace(safePhase+'_post','失敗','通信応答なし');trace('server_trace','スキップ','サーバー未到達または応答なし');clientDiagnostic('CLIENT_TRANSPORT_ERROR',safePhase+'-fetch',diagnosticId);if(requestOperation)trace('request_operation','失敗','transport error / correlation '+(diagnosticId||'unavailable'));throw err;}
   diagnostic('http',String(r.status));
   if(!r.ok){diagnostic('gas','未判定');trace('http_response','失敗','HTTP '+r.status);trace('server_trace','スキップ','HTTP error response');clientDiagnostic('CLIENT_HTTP_ERROR',safePhase+'-http',diagnosticId);if(requestOperation)trace('request_operation','失敗','HTTP response unavailable / correlation '+(diagnosticId||'unavailable'));throw Error('通信結果を確認できません。');}
   let result;trace('response_body','開始','本文を解析');try{const parseStartedAt=monotonicNow();result=await r.json();if(measurement)measurement.responseParseMs=monotonicNow()-parseStartedAt;diagnostic('json','成功');trace('response_body','成功','JSON本文を取得');}catch(err){diagnostic('json','失敗');trace('response_body','失敗','JSON本文を取得できません');trace('server_trace','スキップ','応答本文なし');clientDiagnostic('CLIENT_RESPONSE_PARSE_ERROR',safePhase+'-response',diagnosticId);if(requestOperation)trace('request_operation','失敗','response parse error / correlation '+(diagnosticId||'unavailable'));throw err;}
   if(!result||typeof result!=='object'||Array.isArray(result)){diagnostic('json','失敗');trace('api_result','失敗','response shape invalid');trace('server_trace','スキップ','trace unavailable');clientDiagnostic('CLIENT_RESPONSE_PARSE_ERROR',safePhase+'-response',diagnosticId);if(requestOperation)trace('request_operation','失敗','response shape invalid / correlation '+(diagnosticId||'unavailable'));throw Error('通信結果を確認できません。');}
+  if(result.auth&&typeof result.auth.sessionId==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(result.auth.sessionId))authStore.set(result.auth.sessionId);
+  else if(activeSession)authStore.remove();
   if(measurement&&result.performance&&result.performance.requestId===measurement.requestId)measurement.server=result.performance;
+  if(!result.ok&&result.code==='AUTHENTICATION_FAILED'&&activeSession&&!sessionRetry){authStore.remove();const priorFetchMs=measurement&&Number.isFinite(measurement.fetchMs)?measurement.fetchMs:0,priorParseMs=measurement&&Number.isFinite(measurement.responseParseMs)?measurement.responseParseMs:0;try{await ensureFreshIdToken();}catch(error){throw error;}trace('auth_session','情報','session失効を検出しLINE認証へ復帰');const retried=await api(fields,phase,measurement,true);if(measurement){measurement.fetchMs+=priorFetchMs;measurement.responseParseMs+=priorParseMs;}return retried;}
   if(!result.ok){const safeCode=typeof result.code==='string'&&Object.prototype.hasOwnProperty.call(messages,result.code)?result.code:'OTHER';diagnostic('gas','失敗（'+safeCode+'）');trace('api_result','失敗','code '+safeCode);if(diagnosticEnabled&&Array.isArray(result.trace))for(const item of result.trace){if(item&&/^[a-z0-9_-]{1,48}$/.test(item.stage||'')&&['開始','成功','失敗','スキップ','情報'].includes(item.state))trace('gas_'+item.stage,item.state,'server +'+(Number.isFinite(item.ms)?item.ms:'?')+'ms');}else trace('server_trace','スキップ','応答にサーバートレースなし');if(requestOperation){if(diagnosticEnabled&&REQUEST_DIAGNOSTIC_CODES.has(result.diagnosticCode)){trace('request_gas_diagnostic','失敗','code '+result.diagnosticCode+' / correlation '+(result.diagnosticId||diagnosticId||'unavailable'));}else trace('request_operation','失敗','GAS rejected / correlation '+(diagnosticId||'unavailable'));}if(result.code==='OUTCOME_UNKNOWN'&&diagnosticEnabled&&SHIFT_MUTATION_DIAGNOSTIC_CODES.has(result.diagnosticCode)){if(measurement)measurement.gasDiagnosticCode=result.diagnosticCode;trace('gas_outcome_diagnostic','情報','code '+result.diagnosticCode);}if(result.code==='AUTHENTICATION_FAILED'&&AUTH_FAILURE_DIAGNOSTIC_CODES.has(result.diagnosticCode)){trace('auth_verify','失敗','code '+result.diagnosticCode+(result.diagnosticCode==='VERIFY_HTTP_ERROR'&&Number.isInteger(result.httpStatus)&&result.httpStatus>=100&&result.httpStatus<=599?' / HTTP '+result.httpStatus:''));}clientDiagnostic('CLIENT_SERVER_REJECTED',safePhase+'-application',diagnosticId);const e=Error(messages[result.code]||'処理できませんでした。');e.code=result.code;e.result=result;if(requestOperation&&diagnosticEnabled&&REQUEST_DIAGNOSTIC_CODES.has(result.diagnosticCode)){e.diagnosticCode=result.diagnosticCode;e.diagnosticId=/^[a-f0-9]{12}$/.test(result.diagnosticId||'')?result.diagnosticId:diagnosticId;}if(result.code==='AUTHENTICATION_FAILED'&&AUTH_FAILURE_DIAGNOSTIC_CODES.has(result.diagnosticCode)){e.diagnosticCode=result.diagnosticCode;if(result.diagnosticCode==='VERIFY_HTTP_ERROR'&&Number.isInteger(result.httpStatus)&&result.httpStatus>=100&&result.httpStatus<=599)e.httpStatus=result.httpStatus;if(result.verifyRequest&&typeof result.verifyRequest==='object')e.verifyRequest=result.verifyRequest;}throw e;}
   diagnostic('gas','成功（ok=true）');
   trace('api_result','成功','ok=true');if(requestOperation&&diagnosticEnabled&&REQUEST_DIAGNOSTIC_CODES.has(result.diagnosticCode))trace('request_gas_diagnostic','成功','code '+result.diagnosticCode+' / correlation '+(result.diagnosticId||diagnosticId||'unavailable'));if(diagnosticEnabled&&Array.isArray(result.trace))for(const item of result.trace){if(item&&/^[a-z0-9_-]{1,48}$/.test(item.stage||'')&&['開始','成功','失敗','スキップ','情報'].includes(item.state))trace('gas_'+item.stage,item.state,'server +'+(Number.isFinite(item.ms)?item.ms:'?')+'ms');}else trace('server_trace','スキップ','応答にサーバートレースなし');
@@ -225,10 +257,17 @@ function renderAuthDetails(verifyRequest){
 function clearConnectionError(){attendancePanel.classList.remove('connection-error');connectionError.hidden=true;diagnosticPanel.hidden=!diagnosticEnabled;}
 function validTime(value){return typeof value==='string'&&/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value);}
 function isQuarterHourTime(value){return validTime(value)&&Number(value.slice(3))%15===0;}
+const timeSelectOptions=new WeakMap();
 function populateTimeSelect(select,value=''){
- const blank=document.createElement('option');blank.value='';blank.textContent='';select.replaceChildren(blank);
- for(let hour=0;hour<24;hour++)for(const minute of ['00','15','30','45']){const option=document.createElement('option');option.value=String(hour).padStart(2,'0')+':'+minute;option.textContent=option.value;select.appendChild(option);}
- if(value&&!isQuarterHourTime(value)){const option=document.createElement('option');option.value=value;option.textContent=value+'（登録済み）';select.appendChild(option);}
+ let state=timeSelectOptions.get(select);
+ if(!state){
+  const options=[document.createElement('option')];options[0].value='';options[0].textContent='';
+  for(let hour=0;hour<24;hour++)for(const minute of ['00','15','30','45']){const option=document.createElement('option');option.value=String(hour).padStart(2,'0')+':'+minute;option.textContent=option.value;options.push(option);}
+  select.replaceChildren(...options);state={custom:null};timeSelectOptions.set(select,state);
+ }
+ const customValue=value&&!isQuarterHourTime(value)?value:'';
+ if(state.custom&&state.custom.value!==customValue){select.removeChild(state.custom);state.custom=null;}
+ if(customValue&&!state.custom){const option=document.createElement('option');option.value=customValue;option.textContent=customValue+'（登録済み）';select.appendChild(option);state.custom=option;}
  select.value=value||'';
 }
 populateTimeSelect(startTimeInput);populateTimeSelect(endTimeInput);
@@ -275,15 +314,18 @@ function renderRequests(requests){
   cancel.addEventListener('click',()=>cancelEmployeeRequest(row.requestId));line.appendChild(cancel);requestStatusList.appendChild(line);
  }
 }
-async function refreshEmployeeRequests({quiet=false}={}){
- if(!employeeRequestRole)return false;requestListAttempted=true;
- try{const result=await api({action:'requestList'});renderRequests(result.requests);return true;}
- catch(error){if(!quiet&&error.code!=='AUTH_RECOVERY_NAVIGATING')status.textContent=error.message||'申請状況を取得できませんでした。';return false;}
+function refreshEmployeeRequests({quiet=false}={}){
+ if(!employeeRequestRole)return Promise.resolve(false);if(employeeRequestPromise)return employeeRequestPromise;requestListAttempted=true;
+ const pending=(async()=>{try{const result=await api({action:'requestList'});renderRequests(result.requests);return true;}
+ catch(error){requestStatusSection.hidden=false;requestStatusList.textContent='申請状況を取得できません。再接続してください。';if(!quiet&&error.code!=='AUTH_RECOVERY_NAVIGATING')status.textContent=error.message||'申請状況を取得できませんでした。';return false;}})();
+ employeeRequestPromise=pending;return pending.finally(()=>{if(employeeRequestPromise===pending)employeeRequestPromise=null;});
 }
 function renderManagerRequests(requests){
  managerRequestList.replaceChildren();
  const ordered=(Array.isArray(requests)?requests:[]).filter(row=>row&&typeof row.requestId==='string'&&row.requestId&&row.status==='申請中'&&['修正申請','削除申請'].includes(row.requestType)).sort((a,b)=>String(a.workDate).localeCompare(String(b.workDate))||(Number(a.employeeOrder)||0)-(Number(b.employeeOrder)||0));
- managerRequestsCache=ordered;managerRequestSection.hidden=ordered.length===0;managerRequestCount.textContent=ordered.length+'件の申請があります。';
+ managerRequestsCache=ordered;managerRequestSelection=new Set([...managerRequestSelection].filter(id=>ordered.some(request=>request.requestId===id)));managerRequestSection.hidden=ordered.length===0;managerRequestCount.textContent=ordered.length+'件の申請があります。';
+ managerRequestSelectAll.checked=ordered.length>0&&ordered.every(request=>managerRequestSelection.has(request.requestId));managerRequestSelectAll.indeterminate=managerRequestSelection.size>0&&!managerRequestSelectAll.checked;
+ managerRequestBatchApprove.disabled=managerRequestSelection.size===0||busy;
  for(const request of ordered){
   const row=document.createElement('div');row.className='manager-request-row';row.dataset.managerRequestRow='true';row.dataset.requestId=request.requestId;
   const heading=document.createElement('div');heading.className='manager-request-heading';
@@ -297,6 +339,7 @@ function renderManagerRequests(requests){
    const end=document.createElement('select');populateTimeSelect(end,request.endTime||'');end.dataset.reviewField='true';end.dataset.reviewEnd='true';end.setAttribute('aria-label','承認終了時刻');fields.appendChild(end);
   }else{const startTime=request.startTime||'',endTime=request.endTime||'';if(startTime||endTime){const times=document.createElement('span');times.textContent=startTime&&endTime?startTime+' ～ '+endTime:(startTime||endTime);times.dataset.reviewReadOnlyTimes='true';fields.appendChild(times);}}
   row.appendChild(fields);
+  const selection=document.createElement('label');selection.className='manager-request-selection';const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.checked=managerRequestSelection.has(request.requestId);checkbox.dataset.reviewSelect='true';checkbox.setAttribute('aria-label',(request.displayName||'従業員')+'の申請を選択');checkbox.addEventListener('change',()=>{if(checkbox.checked)managerRequestSelection.add(request.requestId);else managerRequestSelection.delete(request.requestId);renderManagerRequests(managerRequestsCache);});selection.appendChild(checkbox);selection.appendChild(document.createTextNode('選択'));row.appendChild(selection);
   const actions=document.createElement('div');actions.className='manager-request-actions';
   const approveAction=document.createElement('div');approveAction.className='save-action';
   const approve=document.createElement('button');approve.type='button';approve.textContent='承認';approve.dataset.reviewApprove='true';approve.dataset.requestId=request.requestId;approve.addEventListener('click',()=>approveManagerRequest(request,row));approveAction.appendChild(approve);actions.appendChild(approveAction);
@@ -306,9 +349,20 @@ function renderManagerRequests(requests){
  }
  applyWriteMode();
 }
-async function refreshManagerRequests({quiet=false}={}){
- try{const result=await api({action:'requestList'});renderManagerRequests(result.requests);managerRequestListAttempted=true;return true;}
- catch(error){managerRequestCount.textContent='申請一覧を取得できません。再接続してください。';if(!quiet&&error.code!=='AUTH_RECOVERY_NAVIGATING')status.textContent=error.message||'申請一覧を取得できませんでした。';return false;}
+async function approveManagerRequestsBatch(){
+ if(busy)return;const selected=managerRequestsCache.filter(request=>managerRequestSelection.has(request.requestId));if(!selected.length)return;
+ if(!window.confirm(selected.length+'件の申請を一括承認します。よろしいですか？'))return;
+ const items=selected.map(request=>{const row=managerRequestList.querySelector('[data-request-id="'+request.requestId+'"]');const date=row&&row.querySelector('[data-review-date]');const start=row&&row.querySelector('[data-review-start]');const end=row&&row.querySelector('[data-review-end]');return{requestId:request.requestId,workDate:date?date.value:request.workDate,startTime:start?start.value:request.startTime||'',endTime:end?end.value:request.endTime||''};});
+ busy=true;managerRequestSelectAll.disabled=true;managerRequestBatchApprove.disabled=true;status.textContent='';setLoading(true,'申請を一括承認しています…');let responseReceived=false,refreshed=false,listApplied=false,successCount=0,failedCount=0;
+ try{const result=await api({action:'requestApproveBatch',requests:JSON.stringify(items)},'request');responseReceived=true;successCount=Number(result.approvedCount)||0;failedCount=Number(result.failedCount)||0;managerRequestSelection=new Set((result.results||[]).filter(item=>!item.ok).map(item=>item.requestId));if(result.requestListAvailable===true&&Array.isArray(result.pendingRequests)){renderManagerRequests(result.pendingRequests);managerRequestListAttempted=true;listApplied=true;}status.textContent=failedCount?successCount+'件を承認し、'+failedCount+'件は失敗しました。失敗した申請は一覧に残しています。':'選択した'+successCount+'件の申請を承認しました。';}
+ catch(error){if(error.code!=='AUTH_RECOVERY_NAVIGATING')status.textContent='一括承認の結果を確認できません。申請一覧を更新します。'+(error.message||'');}
+ finally{if(!listApplied)refreshed=await refreshManagerRequests({quiet:true});if(!responseReceived&&refreshed)status.textContent+=' 一覧を更新しました。';busy=false;managerRequestSelectAll.disabled=false;applyWriteMode();renderManagerRequests(managerRequestsCache);setLoading(false);}
+}
+function refreshManagerRequests({quiet=false}={}){
+ if(managerRequestPromise)return managerRequestPromise;
+ const pending=(async()=>{try{const result=await api({action:'requestList'});renderManagerRequests(result.requests);managerRequestListAttempted=true;return true;}
+ catch(error){managerRequestCount.textContent='申請一覧を取得できません。再接続してください。';if(!quiet&&error.code!=='AUTH_RECOVERY_NAVIGATING')status.textContent=error.message||'申請一覧を取得できませんでした。';return false;}})();
+ managerRequestPromise=pending;return pending.finally(()=>{if(managerRequestPromise===pending)managerRequestPromise=null;});
 }
 function uncertainApiError(error){return !error.code||['CLIENT_TRANSPORT_ERROR','CLIENT_HTTP_ERROR','CLIENT_RESPONSE_PARSE_ERROR','CLIENT_SERVER_REJECTED'].includes(error.code);}
 async function approveManagerRequest(request,row){
@@ -320,7 +374,7 @@ async function approveManagerRequest(request,row){
  if(request.requestType==='修正申請'&&(!validTime(startTime)||!validTime(endTime)||startTime===endTime)){status.textContent=messages.INVALID_REQUEST;return;}
  busy=true;applyWriteMode();retry.disabled=true;setLoading(true,'申請を承認しています…');status.textContent='';let success=false,needsRefresh=false;
  trace('request_approve_operation','開始','manager approval initiated');
- try{await api({action:'requestApprove',requestId:request.requestId,workDate,startTime,endTime},'request');success=true;needsRefresh=true;trace('request_approve_operation','成功','API response received');}
+ try{const result=await api({action:'requestApprove',requestId:request.requestId,workDate,startTime,endTime},'request');success=true;if(result.requestListAvailable===true&&Array.isArray(result.pendingRequests)){renderManagerRequests(result.pendingRequests);managerRequestListAttempted=true;status.textContent='申請を承認しました。';}else needsRefresh=true;trace('request_approve_operation','成功','API response received');}
  catch(error){needsRefresh=uncertainApiError(error)||['APPROVAL_OUTCOME_UNKNOWN','APPROVAL_SAVED_REQUEST_REMAINS','REQUEST_NOT_FOUND','REQUEST_NOT_PENDING','REQUEST_STORAGE_UNAVAILABLE'].includes(error.code);if(error.code!=='AUTH_RECOVERY_NAVIGATING'){trace('request_approve_operation','失敗',error.diagnosticCode&&REQUEST_DIAGNOSTIC_CODES.has(error.diagnosticCode)?'code '+error.diagnosticCode+' / correlation '+(error.diagnosticId||'unavailable'):'API failure');status.textContent=uncertainApiError(error)?'承認結果を確認できません。最新の勤務データを確認してから、申請一覧を確認してください。':error.message||'承認できませんでした。';}}
  finally{if(needsRefresh){const refreshed=await refreshManagerRequests({quiet:true});trace('request_approve_list_refresh',refreshed?'成功':'失敗','request list refresh');if(success)status.textContent='申請を承認しました。';else if(refreshed&&status.textContent==='承認結果を確認できません。最新の勤務データを確認してから、申請一覧を確認してください。')status.textContent+=' 一覧を更新しました。';}busy=false;retry.disabled=false;applyWriteMode();setLoading(false);}
 }
@@ -348,7 +402,7 @@ async function submitEmployeeRequest(requestType){
   else if(error.code==='AUTH_RECOVERY_NAVIGATING')return;
   else status.textContent=unknown?'申請結果を確認できません。申請状況を更新しています。':error.message||'申請できませんでした。';
  }finally{
-  if(success||unknown){const refreshed=await refreshEmployeeRequests({quiet:true});if(success)status.textContent=requestType==='修正申請'?'修正申請を受け付けました。':'削除申請を受け付けました。';else if(refreshed)status.textContent='申請結果を確認しました。申請状況をご確認ください。';else status.textContent='申請結果を確認できません。通信状態を確認して再接続してください。';}
+ if(success){await refreshEmployeeRequests({quiet:true});status.textContent=requestType==='修正申請'?'修正申請を受け付けました。':'削除申請を受け付けました。';}else if(unknown){const refreshed=await refreshEmployeeRequests({quiet:true});if(refreshed)status.textContent='申請結果を確認しました。申請状況をご確認ください。';else status.textContent='申請結果を確認できません。通信状態を確認して再接続してください。';}
   busy=false;workDateInput.disabled=false;retry.disabled=false;applyWriteMode();setLoading(false);
  }
 }
@@ -366,17 +420,22 @@ function normalizeSchedule(value){if(value===null||typeof value==='undefined')re
 function normalizeAttendance(value){if(value===null||typeof value==='undefined')return null;if(!value||!validTime(value.startTime)||!validTime(value.endTime)||value.startTime===value.endTime)throw Error('attendance format');return {startTime:value.startTime,endTime:value.endTime};}
 function renderManagerRecords(records){
  managerRecords=Array.isArray(records)?records:[];
- managerEmployeeSelect.replaceChildren();
+ managerRecordsByActorId=new Map();managerEntryStatesByActorId=new Map();
+ for(const row of managerRecords){const state=managerEntryState(row);if(!managerRecordsByActorId.has(row.targetActorId)){managerRecordsByActorId.set(row.targetActorId,row);managerEntryStatesByActorId.set(row.targetActorId,state);}}
+ const optionsMatch=managerEmployeeSelect.children.length===managerRecords.length&&managerRecords.every((row,index)=>{
+  const option=managerEmployeeSelect.children[index];return option.value===row.targetActorId&&option.textContent===row.displayName;
+ });
+ if(!optionsMatch){const options=managerRecords.map(row=>{const option=document.createElement('option');option.value=row.targetActorId;option.textContent=row.displayName;return option;});managerEmployeeSelect.replaceChildren(...options);}
  if(!managerRecords.length){selectedManagerEmployeeId='';entryState=null;managerEmployeeSelect.disabled=true;list.replaceChildren();list.textContent='管理対象の従業員はいません。';applyWriteMode();return;}
- for(const row of managerRecords){
-  managerEntryState(row);
-  const option=document.createElement('option');option.value=row.targetActorId;option.textContent=row.displayName;managerEmployeeSelect.appendChild(option);
- }
- if(!managerRecords.some(row=>row.targetActorId===selectedManagerEmployeeId))selectedManagerEmployeeId=managerRecords[0].targetActorId;
+ if(!managerRecordsByActorId.has(selectedManagerEmployeeId))selectedManagerEmployeeId=managerRecords[0].targetActorId;
  managerEmployeeSelect.value=selectedManagerEmployeeId;managerEmployeeSelect.disabled=busy;
- const row=managerRecords.find(item=>item.targetActorId===selectedManagerEmployeeId);
- list.replaceChildren();
+ const row=managerRecordsByActorId.get(selectedManagerEmployeeId);
  if(!row){entryState=null;list.textContent='管理対象の従業員はいません。';applyWriteMode();return;}
+ const currentCard=list.querySelector('[data-manager-card]'),currentState=currentCard&&managerCardStates.get(currentCard);
+ if(currentState){
+  showSelectedManagerRecord(row);return;
+ }
+ list.replaceChildren();
  {
   const schedule=normalizeSchedule(row.schedule),attendance=normalizeAttendance(row.attendance),selected=attendance||schedule;
   const card=document.createElement('article'),title=document.createElement('h2'),date=document.createElement('p'),planned=document.createElement('p'),actual=document.createElement('p'),form=document.createElement('div'),actions=document.createElement('div'),saveAction=document.createElement('div'),deleteAction=document.createElement('div');
@@ -388,8 +447,9 @@ function renderManagerRecords(records){
   populateTimeSelect(end,selected?selected.endTime:'');end.dataset.managerEnd='true';endLabel.append('終了',end);
   save.type='button';save.textContent='保存';save.dataset.managerSave='true';remove.type='button';remove.textContent='削除';remove.dataset.managerDelete='true';saveAction.appendChild(save);deleteAction.appendChild(remove);
   actions.append(saveAction,deleteAction);form.append(startLabel,endLabel,actions);card.append(title,date,planned,actual,form);list.appendChild(card);
-  entryState=managerEntryState(row);
-  const prepare=()=>{if(busy||managerEmployeeSelect.value!==row.targetActorId)return false;entryState=managerEntryState(row);populateTimeSelect(startTimeInput,start.value);populateTimeSelect(endTimeInput,end.value);return true;};
+  entryState=managerEntryStatesByActorId.get(row.targetActorId);
+  const cardState={row,start,end};managerCardStates.set(card,cardState);
+  const prepare=()=>{const activeRow=cardState.row;if(busy||managerEmployeeSelect.value!==activeRow.targetActorId)return false;entryState=managerEntryState(activeRow);populateTimeSelect(startTimeInput,start.value);populateTimeSelect(endTimeInput,end.value);return true;};
   start.addEventListener('input',applyWriteMode);end.addEventListener('input',applyWriteMode);
   save.addEventListener('click',async()=>{const startedAt=monotonicNow();if(!prepare())return;await mutateEntry('save',startedAt);});
   remove.addEventListener('click',async()=>{const startedAt=monotonicNow();if(!prepare())return;await mutateEntry('delete',startedAt);});
@@ -397,22 +457,34 @@ function renderManagerRecords(records){
  applyWriteMode();
 }
 function managerEntryState(row){
- if(typeof row.targetActorId!=='string'||!row.targetActorId||typeof row.displayName!=='string'||!Number.isSafeInteger(row.revision)||row.revision<0||typeof row.stateToken!=='string'||!/^[a-f0-9]{64}$/.test(row.stateToken))throw Error('manager entry identity');
- return {employeeId:row.targetActorId,attendanceEmployeeId:row.attendanceEmployeeId||'',displayName:row.displayName,revision:row.revision,stateToken:row.stateToken,schedule:normalizeSchedule(row.schedule),attendance:normalizeAttendance(row.attendance)};
+ if(typeof row.targetActorId!=='string'||!row.targetActorId||typeof row.displayName!=='string')throw Error('manager entry identity');
+ return {employeeId:row.targetActorId,attendanceEmployeeId:row.attendanceEmployeeId||'',displayName:row.displayName,schedule:normalizeSchedule(row.schedule),attendance:normalizeAttendance(row.attendance)};
+}
+function showSelectedManagerRecord(row){
+ const card=list.querySelector('[data-manager-card]'),state=card&&managerCardStates.get(card);
+ if(!state){renderManagerRecords(managerRecords);return;}
+ const schedule=normalizeSchedule(row.schedule),attendance=normalizeAttendance(row.attendance),selected=attendance||schedule;
+ state.row=row;card.dataset.managerEmployeeId=row.targetActorId;card.dataset.hasValues=String(!!(schedule||attendance));card.dataset.hasAttendance=String(!!attendance);
+ card.children[0].textContent=row.displayName;card.children[1].textContent='勤務日: '+row.workDate;
+ card.children[2].textContent='予定: '+(schedule&&schedule.startTime&&schedule.endTime?rangeText(scheduleTime(schedule.startTime),scheduleTime(schedule.endTime),row.plannedEndNextDay):'未登録');
+ card.children[3].textContent='開始・終了: '+(attendance?rangeText(attendance.startTime,attendance.endTime,row.actualEndNextDay):'未登録');
+ populateTimeSelect(state.start,selected?selected.startTime:'');populateTimeSelect(state.end,selected?selected.endTime:'');
+ entryState=managerEntryStatesByActorId.get(row.targetActorId)||managerEntryState(row);applyWriteMode();
 }
 function render(data){
- list.replaceChildren();entryState=null;dateClass=data.dateClass;managerCreateSection.hidden=data.actorRole!=='manager';
+ entryState=null;dateClass=data.dateClass;managerCreateSection.hidden=data.actorRole!=='manager';
  managerEmployeeLabel.hidden=data.actorRole!=='manager';
  const nextEmployeeRequestRole=data.actorRole==='employee';
  if(!nextEmployeeRequestRole||!employeeRequestRole){employeeRequestsCache=[];requestListAttempted=false;requestStatusSection.hidden=true;requestStatusSection.open=false;}
  employeeRequestRole=nextEmployeeRequestRole;managerRequestSection.hidden=data.actorRole!=='manager' || managerRequestsCache.length === 0;
  monthSheetsMessage.hidden=true;monthSheetsMessage.textContent='';entryCard.hidden=true;
- if(data.monthSheetsMissing){managerRecords=[];selectedManagerEmployeeId='';managerEmployeeSelect.replaceChildren();managerEmployeeSelect.disabled=true;list.replaceChildren();monthSheetsMessage.textContent='対象月のシフト表または勤怠表がありません。';monthSheetsMessage.hidden=false;applyWriteMode();return;}
+ if(data.monthSheetsMissing){managerRecords=[];managerRecordsByActorId=new Map();managerEntryStatesByActorId=new Map();selectedManagerEmployeeId='';managerEmployeeSelect.replaceChildren();managerEmployeeSelect.disabled=true;list.replaceChildren();monthSheetsMessage.textContent='対象月のシフト表または勤怠表がありません。';monthSheetsMessage.hidden=false;applyWriteMode();return;}
  if(data.actorRole==='employee'&&data.selfShift){
-  managerRecords=[];managerEmployeeSelect.replaceChildren();managerEmployeeSelect.disabled=true;
-  const value=data.selfShift;if(typeof value.employeeId!=='string'||!value.employeeId||typeof value.displayName!=='string'||!value.displayName.trim()||!Number.isSafeInteger(value.revision)||value.revision<0||typeof value.stateToken!=='string'||!/^[a-f0-9]{64}$/.test(value.stateToken))throw Error('self entry identity');
+  list.replaceChildren();
+  managerRecords=[];managerRecordsByActorId=new Map();managerEntryStatesByActorId=new Map();managerEmployeeSelect.replaceChildren();managerEmployeeSelect.disabled=true;
+  const value=data.selfShift;if(typeof value.employeeId!=='string'||!value.employeeId||typeof value.displayName!=='string'||!value.displayName.trim())throw Error('self entry identity');
   const schedule=normalizeSchedule(value.schedule),attendance=normalizeAttendance(value.attendance);if(!['today','past','future'].includes(dateClass))throw Error('date class');
-  entryState={employeeId:value.employeeId,attendanceEmployeeId:value.attendanceEmployeeId||'',displayName:value.displayName,revision:value.revision,stateToken:value.stateToken,schedule,attendance};
+  entryState={employeeId:value.employeeId,attendanceEmployeeId:value.attendanceEmployeeId||'',displayName:value.displayName,schedule,attendance};
   employeeName.textContent=entryState.displayName;plannedTime.textContent=schedule?'予定: '+(schedule.startTime||'未入力')+'–'+(schedule.endTime||'未入力')+(schedule.startTime&&schedule.endTime&&schedule.endTime<schedule.startTime?'（翌日）':''):'シフト予定は未登録です。';
   populateTimeSelect(startTimeInput,attendance?attendance.startTime:(schedule?schedule.startTime:''));populateTimeSelect(endTimeInput,attendance?attendance.endTime:(schedule?schedule.endTime:''));entryCard.hidden=false;applyWriteMode();return;
  }
@@ -425,23 +497,30 @@ function entryOutcomeMatches(data,type,previous,expectedWorkDate,startTime,endTi
  else if(data.actorRole==='employee')value=data.selfShift;
  if(!value)return false;
  const schedule=value.schedule||null,attendance=value.attendance||null;
- // The canonical sheet readback confirms a mutation. revision remains a numeric
- // compatibility field, but is no longer an ordered success signal.
+ // The canonical sheet readback confirms a mutation.
  if(type==='delete')return schedule===null&&attendance===null;
  if(!schedule||schedule.startTime!==startTime||schedule.endTime!==endTime)return false;
  if(data.dateClass==='future'){const old=previous.attendance;return (old===null&&attendance===null)||(old&&attendance&&old.startTime===attendance.startTime&&old.endTime===attendance.endTime);}
  return !!attendance&&attendance.startTime===startTime&&attendance.endTime===endTime;
 }
 function applyMutationResult(result,type,previous,workDate){
- if(!result||result.ok!==true||result.employeeId!==previous.employeeId||result.workDate!==workDate||!Number.isSafeInteger(result.revision))throw Error('mutation response');
+ if(!result||result.ok!==true||result.employeeId!==previous.employeeId||result.workDate!==workDate)throw Error('mutation response');
  const schedule=normalizeSchedule(result.schedule),attendance=normalizeAttendance(result.attendance);
- entryState={...previous,schedule,attendance,revision:result.revision};
+ entryState={...previous,schedule,attendance};
  if(managerCreateSection.hidden){
   plannedTime.textContent=schedule?'予定: '+(schedule.startTime||'未入力')+'–'+(schedule.endTime||'未入力')+(schedule.startTime&&schedule.endTime&&schedule.endTime<schedule.startTime?'（翌日）':''):'シフト予定は未登録です。';
   populateTimeSelect(startTimeInput,attendance?attendance.startTime:(schedule?schedule.startTime:''));populateTimeSelect(endTimeInput,attendance?attendance.endTime:(schedule?schedule.endTime:''));
  }else{
-  const card=[...list.querySelectorAll('[data-manager-card]')].find(item=>item.dataset.managerEmployeeId===previous.employeeId);
-  if(!card)throw Error('manager card missing');
+  const record=managerRecordsByActorId.get(previous.employeeId);
+  if(!record)throw Error('manager record missing');
+  record.schedule=schedule;record.attendance=attendance;
+  record.plannedStart=schedule&&schedule.startTime||'';record.plannedEnd=schedule&&schedule.endTime||'';
+  record.actualStart=(attendance||schedule)&&((attendance||schedule).startTime)||'';record.actualEnd=(attendance||schedule)&&((attendance||schedule).endTime)||'';
+  record.saved=!!attendance;record.plannedEndNextDay=!!(schedule&&schedule.startTime&&schedule.endTime&&schedule.endTime<schedule.startTime);
+  record.actualEndNextDay=!!((attendance||schedule)&&(attendance||schedule).startTime&&(attendance||schedule).endTime&&(attendance||schedule).endTime<(attendance||schedule).startTime);
+  managerEntryStatesByActorId.set(previous.employeeId,managerEntryState(record));
+  const card=list.querySelector('[data-manager-card]');
+  if(!card||card.dataset.managerEmployeeId!==previous.employeeId)throw Error('manager card missing');
   const selected=attendance||schedule,planned=card.querySelector('.times'),actual=card.querySelectorAll('p')[2],start=card.querySelector('[data-manager-start]'),end=card.querySelector('[data-manager-end]');
   planned.textContent='予定: '+(schedule&&schedule.startTime&&schedule.endTime?rangeText(schedule.startTime,schedule.endTime,schedule.endTime<schedule.startTime):'未登録');
   actual.textContent='開始・終了: '+(attendance?rangeText(attendance.startTime,attendance.endTime,attendance.endTime<attendance.startTime):'未登録');
@@ -449,7 +528,6 @@ function applyMutationResult(result,type,previous,workDate){
   card.dataset.hasValues=String(!!(schedule||attendance));card.dataset.hasAttendance=String(!!attendance);
   if(selectedManagerEmployeeId===previous.employeeId){populateTimeSelect(startTimeInput,selected?selected.startTime:'');populateTimeSelect(endTimeInput,selected?selected.endTime:'');}
  }
- applyWriteMode();
 }
 async function mutateEntry(type,operationStartedAt=monotonicNow()){
  const current=entryState;if(!current||busy)return;if(!shiftWritesEnabled){clearConnectionError();status.textContent=messages.DISABLED;return;}
@@ -469,28 +547,19 @@ async function mutateEntry(type,operationStartedAt=monotonicNow()){
  busy=true;workDateInput.disabled=true;retry.disabled=true;applyWriteMode();setLoading(true,type==='delete'?'勤務情報を削除しています…':'勤務情報を保存しています…');let failure=null,successMessage='';
  try{
   let result=null;
-  try{result=await api({action:'shiftMutation',type:type==='delete'?'delete':(current.schedule?'update':'create'),requestId,employeeId:current.employeeId,workDate:saveDate,expectedRevision:String(current.revision),expectedStateToken:current.stateToken,startTime,endTime},'mutation',measurement);}catch(err){failure=err;}
+  try{result=await api({action:'shiftMutation',type:type==='delete'?'delete':(current.schedule?'update':'create'),requestId,employeeId:current.employeeId,workDate:saveDate,startTime,endTime},'mutation',measurement);}catch(err){failure=err;}
   if(failure&&['AUTH_RECOVERY_NAVIGATING','TOKEN_EXPIRED_RECOVERY_FAILED','AUTHENTICATION_FAILED'].includes(failure.code)){
    if(failure.code!=='AUTH_RECOVERY_NAVIGATING')showConnectionError(failure.code==='TOKEN_EXPIRED_RECOVERY_FAILED'?failure.message:messages.AUTHENTICATION_FAILED,failure.code);
    return;
   }
   if(result){const updateStartedAt=monotonicNow();applyMutationResult(result,type,current,saveDate);measurement.uiUpdateMs=monotonicNow()-updateStartedAt;if(result.performance&&result.performance.requestId===requestId)measurement.server=result.performance;measurement.outcome='mutation_success';clearConnectionError();successMessage=type==='delete'?'削除しました。':'保存しました。';
-   // A successful mutation response is not the canonical list response. Reconcile
-   // once, but only adopt a matching row so stale/empty reads cannot undo success.
-   const reconciliationSequence=++requestSequence,readbackMeasurement={requestId,fetchStartedAt:null,responseReceivedAt:null,fetchMs:null,responseParseMs:null,uiUpdateMs:null};
-   try{
-    const canonical=await api({action:'attendanceList',workDate:saveDate},'readback',readbackMeasurement);
-    if(reconciliationSequence===requestSequence&&workDateInput.value===saveDate&&canonical.workDate===saveDate&&canonical.actorRole==='manager'&&Array.isArray(canonical.records)){
-     const row=canonical.records.find(item=>item&&item.targetActorId===current.employeeId),matches=type==='delete'?(row&&row.revision>=result.revision&&!row.schedule&&!row.attendance):(row&&row.revision>=result.revision&&row.schedule&&row.schedule.startTime===startTime&&row.schedule.endTime===endTime&&(dateClass==='future'?JSON.stringify(row.attendance)===JSON.stringify(current.attendance):row.attendance&&row.attendance.startTime===startTime&&row.attendance.endTime===endTime));
-     if(matches&&selectedManagerEmployeeId===current.employeeId){const reconcileStartedAt=monotonicNow();renderManagerRecords(canonical.records);measurement.recovery={action:'attendanceList',fetchMs:readbackMeasurement.fetchMs,responseParseMs:readbackMeasurement.responseParseMs,uiUpdateMs:monotonicNow()-reconcileStartedAt};}
-    }
-   }catch(_){/* Keep the successful mutation response as the visible fallback. */}
+   // The successful response contains the canonical target state. Keep the result local.
   }
   else if(failure&&(!failure.code||['OUTCOME_UNKNOWN','ROLLBACK_FAILED','UNAVAILABLE','SAVE_UNKNOWN','TRANSPORT_ERROR'].includes(failure.code))){
    measurement.outcome=failure.code==='OUTCOME_UNKNOWN'?'outcome_unknown':'transport_or_rollback_uncertain';
    if(failure.code==='OUTCOME_UNKNOWN'&&failure.result&&SHIFT_MUTATION_DIAGNOSTIC_CODES.has(failure.result.diagnosticCode))measurement.gasDiagnosticCode=failure.result.diagnosticCode;
    const readbackMeasurement={requestId,fetchStartedAt:null,responseReceivedAt:null,fetchMs:null,responseParseMs:null,uiUpdateMs:null};
-   let refreshed=null;trace('readback_recovery','開始','保存結果確認のためattendanceListを取得');try{refreshed=await load(false,'readback',readbackMeasurement);}catch(_){/* Never automatically replay an uncertain mutation. */}
+   let refreshed=null;trace('readback_recovery','開始','保存結果確認のためattendanceListを取得');try{refreshed=await load(false,'readback',readbackMeasurement,false);}catch(_){/* Never automatically replay an uncertain mutation. */}
    measurement.recovery={action:'attendanceList',fetchMs:readbackMeasurement.fetchMs,responseParseMs:readbackMeasurement.responseParseMs,uiUpdateMs:readbackMeasurement.uiUpdateMs};
    trace('readback_recovery',refreshed?'成功':'失敗','通信・画面更新時間をsave performanceに記録');
    if(refreshed&&entryOutcomeMatches(refreshed,type,current,saveDate,startTime,endTime)){measurement.outcome='confirmed_by_readback';clearConnectionError();successMessage=type==='delete'?'削除結果を再取得で確認しました。':'保存結果を再取得で確認しました。';}
@@ -518,7 +587,7 @@ async function load(show=true,diagnosticPhase='attendance',measurement=null,refr
  try{
   const data=await api({action:'attendanceList',workDate:selectedDate},diagnosticPhase,measurement);responseHandlingStartedAt=monotonicNow();
   processingStage='応答後の要求状態確認';diagnostic('processing',processingStage);
-  if(sequence!==requestSequence||selectedDate!==workDateInput.value){if(data.actorRole==='employee'&&!requestListAttempted){employeeRequestRole=true;await refreshEmployeeRequests({quiet:true});}else if(data.actorRole==='manager'&&!managerRequestListAttempted){managerRequestSection.hidden=false;await refreshManagerRequests({quiet:true});}return null;}
+  if(sequence!==requestSequence||selectedDate!==workDateInput.value)return null;
   processingStage='応答の日付・区分確認';diagnostic('processing',processingStage);
   if(data.workDate!==selectedDate)throw Error('勤怠日の応答を確認できません。');if(Object.prototype.hasOwnProperty.call(data,'dateClass')){if(!['today','past','future'].includes(data.dateClass))throw Error('勤怠日の応答を確認できません。');}else data.dateClass=dateClassFor(selectedDate);
   processingStage='更新権限の反映';diagnostic('processing',processingStage);
@@ -526,10 +595,12 @@ async function load(show=true,diagnosticPhase='attendance',measurement=null,refr
   shiftWritesEnabled=typeof data.shiftWritesEnabled==='boolean'?data.shiftWritesEnabled:legacyWrites;
   attendanceWritesEnabled=typeof data.attendanceWritesEnabled==='boolean'?data.attendanceWritesEnabled:legacyWrites;
   processingStage='画面パネルの切替';diagnostic('processing',processingStage);
-  enrollmentPanel.hidden=true;attendancePanel.hidden=false;processingStage='描画呼び出し';diagnostic('processing',processingStage);diagnostic('render','実行中');try{render(data);diagnostic('render','成功');}catch(renderError){diagnostic('render','失敗');const safeErrorType=['Error','TypeError','RangeError','ReferenceError','SyntaxError','URIError','EvalError'].includes(renderError&&renderError.name)?renderError.name:'Other';trace('render_error','情報','type '+safeErrorType);throw renderError;}processingStage='描画後の操作状態更新';diagnostic('processing',processingStage);applyWriteMode();
+   enrollmentPanel.hidden=true;attendancePanel.hidden=false;processingStage='描画呼び出し';diagnostic('processing',processingStage);diagnostic('render','実行中');try{render(data);diagnostic('render','成功');}catch(renderError){diagnostic('render','失敗');const safeErrorType=['Error','TypeError','RangeError','ReferenceError','SyntaxError','URIError','EvalError'].includes(renderError&&renderError.name)?renderError.name:'Other';trace('render_error','情報','type '+safeErrorType);throw renderError;}processingStage='描画後の操作状態更新';diagnostic('processing',processingStage);
   processingStage='画面メッセージ更新';diagnostic('processing',processingStage);
   if(show&&!status.textContent)status.textContent=data.monthSheetsMissing?'':(!shiftWritesEnabled?'勤務情報の更新は停止中です。':(data.actorRole==='manager'?(entryState?entryState.displayName+'の勤務情報を表示しています。':''):''));
-  if(data.actorRole==='employee'&&refreshRequests)await refreshEmployeeRequests({quiet:true});else if(data.actorRole==='manager'&&refreshRequests)await refreshManagerRequests({quiet:true});else if(data.actorRole!=='employee'){employeeRequestRole=false;employeeRequestsCache=[];requestListAttempted=false;requestStatusSection.hidden=true;requestStatusSection.open=false;if(data.actorRole!=='manager')managerRequestSection.hidden=true;}
+  if(data.actorRole==='employee'&&refreshRequests){requestStatusSection.hidden=false;requestStatusList.textContent='申請状況を読み込んでいます…';void refreshEmployeeRequests({quiet:true});}
+  else if(data.actorRole==='manager'&&refreshRequests){managerRequestSection.hidden=false;managerRequestCount.textContent='申請一覧を読み込んでいます…';void refreshManagerRequests({quiet:true});}
+  else if(data.actorRole!=='employee'){employeeRequestRole=false;employeeRequestsCache=[];requestListAttempted=false;requestStatusSection.hidden=true;requestStatusSection.open=false;if(data.actorRole!=='manager')managerRequestSection.hidden=true;}
   diagnostic('processing','完了');trace('initial_data','成功','処理完了');trace('render_complete','成功','画面更新完了');
   return data;
  }catch(e){
@@ -555,7 +626,7 @@ document.getElementById('enrollment').addEventListener('submit',async e=>{
  finally{setLoading(false);busy=false;button.disabled=false;input.disabled=false;}
 });
 document.getElementById('retry').addEventListener('click',()=>{if(busy)return;if(authRecoveryExhausted){try{const storage=sessionStore();if(storage)storage.removeItem(AUTH_RECOVERY_SESSION_KEY);}catch(_){}authRecoveryExhausted=false;}if(liffReady)load();else start();});
-managerEmployeeSelect.addEventListener('change',()=>{if(busy)return;const selected=managerRecords.find(row=>row.targetActorId===managerEmployeeSelect.value);if(!selected)return;selectedManagerEmployeeId=selected.targetActorId;renderManagerRecords(managerRecords);});
+managerEmployeeSelect.addEventListener('change',()=>{if(busy)return;const selected=managerRecordsByActorId.get(managerEmployeeSelect.value);if(!selected)return;selectedManagerEmployeeId=selected.targetActorId;showSelectedManagerRecord(selected);});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&!busy){if(employeeRequestRole)refreshEmployeeRequests({quiet:true});else if(!managerRequestSection.hidden)refreshManagerRequests({quiet:true});}});
 workDateInput.addEventListener('change',()=>{workDateInput.blur();if(!busy)load(true,'attendance',null,false);});
 managerCreateButton.addEventListener('click',async()=>{
@@ -606,7 +677,9 @@ async function start(){
    liff.login();throw recoveryError('AUTH_RECOVERY_NAVIGATING','LINEのログイン画面へ移動しています…');
   }
   trace('login_state','成功','ログイン中');const tokenState=tokenSnapshot();trace('id_token','情報',tokenState.valid?'有効':'利用不可 '+tokenState.reason);
-  if(recoveryPending){
+  const storedServiceSession=await serviceSessionStore(),hasServiceSession=!!storedServiceSession.get();
+  if(hasServiceSession){if(recoveryPending){try{storage.removeItem(AUTH_RECOVERY_SESSION_KEY);}catch(_){}authRecoveryExhausted=false;}}
+  else if(recoveryPending){
    if(tokenState.valid){try{storage.removeItem(AUTH_RECOVERY_SESSION_KEY);}catch(_){}authRecoveryExhausted=false;}
    else throw expiredRecoveryFailure();
   }else if(!tokenState.valid){if(tokenState.reason==='TOKEN_EXPIRED')beginExpiredTokenRecovery();throw recoveryError('AUTHENTICATION_FAILED','LINE本人確認情報を取得できません。');}
