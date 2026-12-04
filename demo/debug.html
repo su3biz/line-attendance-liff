@@ -44,6 +44,7 @@ const GAS_URL='https://script.google.com/macros/s/AKfycbzdMHPEqF1b2fHhH2y-li0tO4
 const LIFF_INIT_TIMEOUT_MS=15000,API_TIMEOUT_MS=20000;
 const currentUser=document.getElementById('currentUser'),targetUser=document.getElementById('targetUser');
 const changeButton=document.getElementById('changeButton'),backButton=document.getElementById('backButton'),message=document.getElementById('message');
+const AUTH_RECOVERY_SESSION_KEY='lineAttendanceDebugAuthRecoveryAttempt';
 let token='',busy=false;
 const messages={DEBUG_UNAVAILABLE:'ユーザー切替は現在利用できません。',DEBUG_FORBIDDEN:'このLINEアカウントは利用を許可されていません。',
  DEBUG_TARGET_UNAVAILABLE:'切替先は未割当ではありません。画面を再読み込みしてください。',DEBUG_TARGET_FORBIDDEN:'この切替先は許可されていません。',
@@ -56,9 +57,63 @@ function roleLabel(role){return role==='manager'?'店長':role==='employee'?'従
 function setMessage(text,kind=''){message.textContent=text;message.className=kind;}
 function setBusy(value){busy=value;targetUser.disabled=value||targetUser.options.length<=1;changeButton.disabled=value||!targetUser.value;backButton.disabled=value;}
 function withTimeout(promise,ms,code,onTimeout){let timer;const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>{if(onTimeout)onTimeout();reject(Object.assign(new Error(code),{code}));},ms);});return Promise.race([promise,timeout]).finally(()=>clearTimeout(timer));}
-function errorMessage(error){const code=error&&/^[A-Z][A-Z0-9_]{0,63}$/.test(error.code||'')?error.code:'INITIALIZATION_FAILED';return code+'：'+(messages[code]||'処理に失敗しました。状態を確認してください。');}
+const AUTH_DIAGNOSTIC_CODES=['VERIFY_CONFIG_INVALID','VERIFY_TRANSPORT_ERROR','VERIFY_RESPONSE_INVALID','VERIFY_HTTP_ERROR','VERIFY_RESPONSE_READ_ERROR','VERIFY_JSON_INVALID','CLAIM_ISSUER_MISMATCH','CLAIM_AUDIENCE_MISMATCH','CLAIM_SUB_INVALID','CLAIM_EXPIRY_INVALID','CLAIM_EXPIRED'];
+const LINE_ERROR_REASONS={INVALID_ID_TOKEN:'形式または署名不正',INVALID_ISSUER:'発行元不一致',TOKEN_EXPIRED:'期限切れ',AUDIENCE_MISMATCH:'Audience不一致',NONCE_MISMATCH:'nonce不一致',SUBJECT_MISMATCH:'subject不一致',OTHER:'LINE理由を分類できません',NOT_AVAILABLE:'不明'};
+function authDiagnosticText(error){
+ const d=error&&error.authDiagnostics;
+ const idTokenPresent=d?d.idTokenPresent===true:error&&error.idTokenPresent===true;
+ const code=error&&AUTH_DIAGNOSTIC_CODES.includes(error.diagnosticCode)?error.diagnosticCode:'未取得';
+ const status=Number.isInteger(d&&d.httpStatus)?String(d.httpStatus):'未取得';
+ if(!d)return '\n診断: IDトークン取得='+(idTokenPresent?'有':'無')+', GAS詳細=未返却（診断設定OFFまたは詳細なし）';
+ const lineCode=['invalid_request','invalid_client','access_denied','temporarily_unavailable','server_error','OTHER','NOT_AVAILABLE'].includes(d.lineErrorCode)?d.lineErrorCode:'OTHER';
+ const reason=LINE_ERROR_REASONS[d.lineErrorReason]||'未分類';
+ const yesNo=value=>value===true?'一致/有効':value===false?'不一致/無効':'未判定';
+ return '\n診断: IDトークン取得='+(idTokenPresent?'有':'無')+', 詳細コード='+code+', Verify HTTP='+status+', LINEコード='+lineCode+', 理由='+reason+', 有効期限='+yesNo(d.tokenExpiryValid)+', チャネル='+yesNo(d.channelIdMatches);
+}
+let authRecoveryExhausted=false;
+function sessionStore(){try{return window.sessionStorage||null;}catch(_){return null;}}
+function tokenSnapshot(){
+ let currentToken='',decoded=null;try{currentToken=liff.getIDToken()||'';}catch(_){}try{decoded=typeof liff.getDecodedIDToken==='function'?liff.getDecodedIDToken():null;}catch(_){}
+ token=currentToken;
+ if(!currentToken)return {valid:false,reason:'TOKEN_NOT_FOUND'};
+ if(typeof liff.getDecodedIDToken!=='function')return {valid:false,reason:'EXP_INVALID'};
+ const exp=decoded&&decoded.exp;
+ if(typeof exp!=='number'||!Number.isFinite(exp)||exp<=0)return {valid:false,reason:'EXP_INVALID'};
+ return exp>Date.now()/1000?{valid:true,reason:'TOKEN_VALID'}:{valid:false,reason:'TOKEN_EXPIRED'};
+}
+function recoveryFailure(error){
+ const failure=Object.assign(new Error('再認証後もLINE本人確認を完了できませんでした。画面を閉じ、LINEアプリから開き直してください。'),{code:'TOKEN_EXPIRED_RECOVERY_FAILED'});
+ if(error){failure.diagnosticCode=error.diagnosticCode||'';failure.authDiagnostics=error.authDiagnostics;failure.idTokenPresent=error.idTokenPresent;}
+ return failure;
+}
+function beginExpiredTokenRecovery(error){
+ const storage=sessionStore();
+ if(!storage)throw error||recoveryFailure();
+ if(authRecoveryExhausted)throw recoveryFailure(error);
+ try{if(storage.getItem(AUTH_RECOVERY_SESSION_KEY))throw recoveryFailure(error);storage.setItem(AUTH_RECOVERY_SESSION_KEY,'debug-auth-recovery');}
+ catch(failure){if(failure&&failure.code==='TOKEN_EXPIRED_RECOVERY_FAILED')throw failure;throw recoveryFailure(error);}
+ authRecoveryExhausted=true;
+ let inLiffBrowser=false;try{inLiffBrowser=liff.isInClient()===true;}catch(_){throw recoveryFailure(error);}
+ try{
+  if(inLiffBrowser){window.location.reload();throw Object.assign(new Error('認証を再確認しています…'),{code:'AUTH_RECOVERY_NAVIGATING'});}
+  if(liff.isLoggedIn())liff.logout();
+  const redirectUri=new URL(window.location.pathname,window.location.origin).toString();
+  liff.login({redirectUri});
+  throw Object.assign(new Error('LINEのログイン画面へ移動しています…'),{code:'AUTH_RECOVERY_NAVIGATING'});
+ }catch(failure){if(failure&&failure.code==='AUTH_RECOVERY_NAVIGATING')throw failure;throw recoveryFailure(error);}
+}
+function ensureFreshIdToken(){
+ const state=tokenSnapshot();
+ if(state.valid)return;
+ if(state.reason==='TOKEN_EXPIRED')beginExpiredTokenRecovery();
+ throw Object.assign(new Error(messages.AUTHENTICATION_FAILED),{code:'AUTHENTICATION_FAILED',idTokenPresent:!!token,diagnosticCode:'NOT_CALLED'});
+}
+function isExpiredVerifyFailure(error){return !!error&&error.code==='AUTHENTICATION_FAILED'&&error.authDiagnostics&&error.authDiagnostics.lineErrorReason==='TOKEN_EXPIRED';}
+function clearRecoveryMarker(){const storage=sessionStore();if(storage)try{storage.removeItem(AUTH_RECOVERY_SESSION_KEY);}catch(_){}authRecoveryExhausted=false;}
+function errorMessage(error){const code=error&&/^[A-Z][A-Z0-9_]{0,63}$/.test(error.code||'')?error.code:'INITIALIZATION_FAILED';return code+'：'+(messages[code]||error&&error.message||'処理に失敗しました。状態を確認してください。')+(['AUTHENTICATION_FAILED','TOKEN_EXPIRED_RECOVERY_FAILED'].includes(code)?authDiagnosticText(error):'');}
 async function callApi(action,fields={}){
- if(!token)throw Object.assign(new Error(messages.AUTHENTICATION_FAILED),{code:'AUTHENTICATION_FAILED'});
+ ensureFreshIdToken();
+ if(!token)throw Object.assign(new Error(messages.AUTHENTICATION_FAILED),{code:'AUTHENTICATION_FAILED',idTokenPresent:false,diagnosticCode:'NOT_CALLED'});
  const body=new URLSearchParams({action,id_token:token,...fields});
  let response,result;
  const controller=typeof AbortController==='function'?new AbortController():null,timeoutCode=action==='debugUserSwitch'?'DEBUG_OUTCOME_UNKNOWN':'TRANSPORT_TIMEOUT';
@@ -68,7 +123,7 @@ async function callApi(action,fields={}){
  try{result=await response.json();}
   catch(_){throw Object.assign(new Error('通信結果が不明です。再操作せず、状態を確認してください。'),{code:action==='debugUserSwitch'?'DEBUG_OUTCOME_UNKNOWN':'RESPONSE_INVALID'});}
   if(!result||typeof result!=='object'||Array.isArray(result))throw Object.assign(new Error('通信結果が不明です。再操作せず、状態を確認してください。'),{code:action==='debugUserSwitch'?'DEBUG_OUTCOME_UNKNOWN':'RESPONSE_INVALID'});
- if(!result.ok)throw Object.assign(new Error(messages[result.code]||'処理できませんでした。'),{code:result.code||'OTHER',correlationId:result.correlationId||''});
+ if(!result.ok){const error=Object.assign(new Error(messages[result.code]||'処理できませんでした。'),{code:result.code||'OTHER',correlationId:result.correlationId||'',diagnosticCode:result.diagnosticCode||'',authDiagnostics:result.authDiagnostics,idTokenPresent:!!token});if(isExpiredVerifyFailure(error))beginExpiredTokenRecovery(error);throw error;}
  return result;
 }
 function userText(user){return user.displayName+'（'+roleLabel(user.role)+'）';}
@@ -77,10 +132,12 @@ async function start(){
  setMessage('LINE認証を確認しています…');
  try{
   await withTimeout(liff.init({liffId:LIFF_ID}),LIFF_INIT_TIMEOUT_MS,'LIFF_INIT_TIMEOUT');
-  if(!liff.isLoggedIn()){const redirect=new URL(window.location.pathname,window.location.origin);liff.login({redirectUri:redirect.toString()});return;}
-  token=liff.getIDToken()||'';
-  if(!token)throw Object.assign(new Error(messages.AUTHENTICATION_FAILED),{code:'AUTHENTICATION_FAILED'});
+  const storage=sessionStore(),recoveryPending=!!storage&&!!storage.getItem(AUTH_RECOVERY_SESSION_KEY);
+  if(!liff.isLoggedIn()){if(recoveryPending)throw recoveryFailure();const redirect=new URL(window.location.pathname,window.location.origin);liff.login({redirectUri:redirect.toString()});return;}
+  const tokenState=tokenSnapshot();
+  if(!tokenState.valid){if(tokenState.reason==='TOKEN_EXPIRED')beginExpiredTokenRecovery();throw Object.assign(new Error(messages.AUTHENTICATION_FAILED),{code:'AUTHENTICATION_FAILED',idTokenPresent:!!token,diagnosticCode:'NOT_CALLED'});}
   const state=await callApi('debugUserSwitchState');
+  if(recoveryPending)clearRecoveryMarker();
   if(!state.currentUser||!Array.isArray(state.targets))throw Object.assign(new Error(messages.DEBUG_STATE_UNAVAILABLE),{code:'DEBUG_STATE_UNAVAILABLE'});
   currentUser.textContent=userText(state.currentUser);
   targetUser.replaceChildren(new Option('ユーザーを選択してください',''));
@@ -88,6 +145,7 @@ async function start(){
   targetUser.disabled=state.targets.length===0;changeButton.disabled=true;
   setMessage(state.targets.length?'許可された切替先を選択してください。':'切替可能な未割当ユーザーはいません。');
  }catch(error){
+  if(error&&error.code==='AUTH_RECOVERY_NAVIGATING'){setMessage(error.message);return;}
   token='';targetUser.replaceChildren(new Option('利用できません',''));targetUser.disabled=true;changeButton.disabled=true;
   currentUser.textContent='ユーザー情報を確認できません';
   setMessage(errorMessage(error), 'error');
@@ -106,6 +164,7 @@ changeButton.addEventListener('click',async()=>{
   const destination=new URL('./index.html',window.location.href);destination.search='';destination.hash='';
   setTimeout(()=>window.location.replace(destination.toString()),350);
  }catch(error){
+  if(error&&error.code==='AUTH_RECOVERY_NAVIGATING'){setMessage(error.message);return;}
   const suffix=error&&/^[a-z0-9]{12}$/.test(error.correlationId||'')?'（照合ID：'+error.correlationId+'）':'';
    currentUser.textContent='切替結果を確認してください';
    setMessage(errorMessage(error)+suffix,'error');
