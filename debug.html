@@ -44,7 +44,7 @@ const GAS_URL='https://script.google.com/macros/s/AKfycbwNVg7XfJfnh1JUq_YDT5GQna
 const LIFF_INIT_TIMEOUT_MS=15000,API_TIMEOUT_MS=20000;
 const currentUser=document.getElementById('currentUser'),targetUser=document.getElementById('targetUser');
 const changeButton=document.getElementById('changeButton'),backButton=document.getElementById('backButton'),message=document.getElementById('message');
-const AUTH_RECOVERY_SESSION_KEY='lineAttendanceAuthRecoveryAttempt';
+const AUTH_RECOVERY_SESSION_KEY='lineAttendanceDebugAuthRecoveryAttempt';
 let token='',busy=false;
 const messages={DEBUG_UNAVAILABLE:'ユーザー切替は現在利用できません。',DEBUG_FORBIDDEN:'このLINEアカウントは利用を許可されていません。',
  DEBUG_TARGET_UNAVAILABLE:'切替先は未割当ではありません。画面を再読み込みしてください。',DEBUG_TARGET_FORBIDDEN:'この切替先は許可されていません。',
@@ -76,8 +76,7 @@ function tokenSnapshot(){
  let currentToken='',decoded=null;try{currentToken=liff.getIDToken()||'';}catch(_){}try{decoded=typeof liff.getDecodedIDToken==='function'?liff.getDecodedIDToken():null;}catch(_){}
  token=currentToken;
  if(!currentToken)return {valid:false,reason:'TOKEN_NOT_FOUND'};
- // Older test doubles may not expose decoded claims; GAS verification remains mandatory.
- if(typeof liff.getDecodedIDToken!=='function')return {valid:true,reason:'EXP_UNAVAILABLE'};
+ if(typeof liff.getDecodedIDToken!=='function')return {valid:false,reason:'EXP_INVALID'};
  const exp=decoded&&decoded.exp;
  if(typeof exp!=='number'||!Number.isFinite(exp)||exp<=0)return {valid:false,reason:'EXP_INVALID'};
  return exp>Date.now()/1000?{valid:true,reason:'TOKEN_VALID'}:{valid:false,reason:'TOKEN_EXPIRED'};
