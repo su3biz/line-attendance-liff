@@ -56,9 +56,22 @@ function roleLabel(role){return role==='manager'?'店長':role==='employee'?'従
 function setMessage(text,kind=''){message.textContent=text;message.className=kind;}
 function setBusy(value){busy=value;targetUser.disabled=value||targetUser.options.length<=1;changeButton.disabled=value||!targetUser.value;backButton.disabled=value;}
 function withTimeout(promise,ms,code,onTimeout){let timer;const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>{if(onTimeout)onTimeout();reject(Object.assign(new Error(code),{code}));},ms);});return Promise.race([promise,timeout]).finally(()=>clearTimeout(timer));}
-function errorMessage(error){const code=error&&/^[A-Z][A-Z0-9_]{0,63}$/.test(error.code||'')?error.code:'INITIALIZATION_FAILED';return code+'：'+(messages[code]||'処理に失敗しました。状態を確認してください。');}
+const AUTH_DIAGNOSTIC_CODES=['VERIFY_CONFIG_INVALID','VERIFY_TRANSPORT_ERROR','VERIFY_RESPONSE_INVALID','VERIFY_HTTP_ERROR','VERIFY_RESPONSE_READ_ERROR','VERIFY_JSON_INVALID','CLAIM_ISSUER_MISMATCH','CLAIM_AUDIENCE_MISMATCH','CLAIM_SUB_INVALID','CLAIM_EXPIRY_INVALID','CLAIM_EXPIRED'];
+const LINE_ERROR_REASONS={INVALID_ID_TOKEN:'形式または署名不正',INVALID_ISSUER:'発行元不一致',TOKEN_EXPIRED:'期限切れ',AUDIENCE_MISMATCH:'Audience不一致',NONCE_MISMATCH:'nonce不一致',SUBJECT_MISMATCH:'subject不一致',OTHER:'LINE理由を分類できません',NOT_AVAILABLE:'不明'};
+function authDiagnosticText(error){
+ const d=error&&error.authDiagnostics;
+ const idTokenPresent=d?d.idTokenPresent===true:error&&error.idTokenPresent===true;
+ const code=error&&AUTH_DIAGNOSTIC_CODES.includes(error.diagnosticCode)?error.diagnosticCode:'未取得';
+ const status=Number.isInteger(d&&d.httpStatus)?String(d.httpStatus):'未取得';
+ if(!d)return '\n診断: IDトークン取得='+(idTokenPresent?'有':'無')+', GAS詳細=未返却（診断設定OFFまたは詳細なし）';
+ const lineCode=['invalid_request','invalid_client','access_denied','temporarily_unavailable','server_error','OTHER','NOT_AVAILABLE'].includes(d.lineErrorCode)?d.lineErrorCode:'OTHER';
+ const reason=LINE_ERROR_REASONS[d.lineErrorReason]||'未分類';
+ const yesNo=value=>value===true?'一致/有効':value===false?'不一致/無効':'未判定';
+ return '\n診断: IDトークン取得='+(idTokenPresent?'有':'無')+', 詳細コード='+code+', Verify HTTP='+status+', LINEコード='+lineCode+', 理由='+reason+', 有効期限='+yesNo(d.tokenExpiryValid)+', チャネル='+yesNo(d.channelIdMatches);
+}
+function errorMessage(error){const code=error&&/^[A-Z][A-Z0-9_]{0,63}$/.test(error.code||'')?error.code:'INITIALIZATION_FAILED';return code+'：'+(messages[code]||'処理に失敗しました。状態を確認してください。')+(code==='AUTHENTICATION_FAILED'?authDiagnosticText(error):'');}
 async function callApi(action,fields={}){
- if(!token)throw Object.assign(new Error(messages.AUTHENTICATION_FAILED),{code:'AUTHENTICATION_FAILED'});
+ if(!token)throw Object.assign(new Error(messages.AUTHENTICATION_FAILED),{code:'AUTHENTICATION_FAILED',idTokenPresent:false,diagnosticCode:'NOT_CALLED'});
  const body=new URLSearchParams({action,id_token:token,...fields});
  let response,result;
  const controller=typeof AbortController==='function'?new AbortController():null,timeoutCode=action==='debugUserSwitch'?'DEBUG_OUTCOME_UNKNOWN':'TRANSPORT_TIMEOUT';
@@ -68,7 +81,7 @@ async function callApi(action,fields={}){
  try{result=await response.json();}
   catch(_){throw Object.assign(new Error('通信結果が不明です。再操作せず、状態を確認してください。'),{code:action==='debugUserSwitch'?'DEBUG_OUTCOME_UNKNOWN':'RESPONSE_INVALID'});}
   if(!result||typeof result!=='object'||Array.isArray(result))throw Object.assign(new Error('通信結果が不明です。再操作せず、状態を確認してください。'),{code:action==='debugUserSwitch'?'DEBUG_OUTCOME_UNKNOWN':'RESPONSE_INVALID'});
- if(!result.ok)throw Object.assign(new Error(messages[result.code]||'処理できませんでした。'),{code:result.code||'OTHER',correlationId:result.correlationId||''});
+ if(!result.ok)throw Object.assign(new Error(messages[result.code]||'処理できませんでした。'),{code:result.code||'OTHER',correlationId:result.correlationId||'',diagnosticCode:result.diagnosticCode||'',authDiagnostics:result.authDiagnostics,idTokenPresent:!!token});
  return result;
 }
 function userText(user){return user.displayName+'（'+roleLabel(user.role)+'）';}
@@ -79,7 +92,7 @@ async function start(){
   await withTimeout(liff.init({liffId:LIFF_ID}),LIFF_INIT_TIMEOUT_MS,'LIFF_INIT_TIMEOUT');
   if(!liff.isLoggedIn()){const redirect=new URL(window.location.pathname,window.location.origin);liff.login({redirectUri:redirect.toString()});return;}
   token=liff.getIDToken()||'';
-  if(!token)throw Object.assign(new Error(messages.AUTHENTICATION_FAILED),{code:'AUTHENTICATION_FAILED'});
+  if(!token)throw Object.assign(new Error(messages.AUTHENTICATION_FAILED),{code:'AUTHENTICATION_FAILED',idTokenPresent:false,diagnosticCode:'NOT_CALLED'});
   const state=await callApi('debugUserSwitchState');
   if(!state.currentUser||!Array.isArray(state.targets))throw Object.assign(new Error(messages.DEBUG_STATE_UNAVAILABLE),{code:'DEBUG_STATE_UNAVAILABLE'});
   currentUser.textContent=userText(state.currentUser);
@@ -119,3 +132,4 @@ start();
 </script>
 </body>
 </html>
+
